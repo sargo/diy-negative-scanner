@@ -79,7 +79,13 @@ After each frame the script prints warnings when:
 - the frame is almost identical to the previous one (film not advanced);
 - the frame extends beyond the camera view.
 
-`ROLL/preview.jpg` always shows the last frame with the detected frame outline.
+Frame edges that cannot be seen are guessed, e.g. on a dark night shot where the picture border merges with the film
+base. The script searches again around the position of the last frames with visible edges: the stand keeps the film
+height and angle, so only the horizontal position comes from your advance. It then places any edges it still cannot
+find there. The framing line says which edges were guessed.
+
+`ROLL/preview.jpg` always shows the last frame with the frame outline: red when detected, orange when (partly)
+guessed.
 
 Options:
 
@@ -175,6 +181,12 @@ ROLL/
   searched perpendicular to them.
 - A vertical edge candidate must have the uniform film base of the inter-frame gap on its outer side.
 - An edge that cannot be seen is derived from the opposite one and the frame size.
+- When an edge is not found, or the frame size or height does not fit the roll, the frame is searched again with
+  the expected position from other frames of the roll (`scan_roll.py`: the last frames with visible edges;
+  `develop_roll.py`: the whole roll). That search uses the stand's film angle and accepts weaker edges near the
+  expected ones. It rejects a single top or bottom edge more than 0.6 mm from the expected film height, and places
+  the still missing edges at the expected position. A frame shifted sideways on purpose (e.g. out of the view) is
+  still found from its visible edge.
 - The scale (px/mm) comes from the perforation pitch (4.75 mm), found by autocorrelation.
 
 **Developing** (`develop_roll.py`).

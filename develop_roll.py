@@ -455,7 +455,9 @@ def main():
         size = [float(np.median([AN[k]['geo']['size_mm'][i] for k in full])) for i in (0, 1)]
     else:
         size = list(fg.FRAME_MM)
-    src = [k for k in nrs if AN[k]['geo']['edges']['top'] == 'detected' and AN[k]['geo']['edges']['bottom'] == 'detected'] or nrs
+    src = [k for k in nrs if AN[k]['geo']['edges']['top'] == 'detected' and AN[k]['geo']['edges']['bottom'] == 'detected']
+    angle = float(np.median([AN[k]['geo']['angle'] for k in src])) if src else None   # the rig keeps the film angle
+    src = src or nrs
     pos_y = [float(np.median([np.mean(np.array(AN[k]['geo']['corners'])[i, 1]) for k in src])) for i in ((0, 1), (2, 3))]
     mid_x = float(np.median([np.array(AN[k]['geo']['corners'])[:, 0].mean() for k in (full or nrs)]))
     log(f'  px/mm {pxmm:.2f} ({"perforation, " + str(len(pxs)) + " frames" if pxs else "rig constant"}); '
@@ -469,7 +471,7 @@ def main():
             sx_prev = np.array(g['corners'])[:, 0].mean()
             AN[nr], SM[nr] = analyse(lin, dict(pxmm=pxmm, size_mm=size, tol=0.015, centre_x=sx_prev if
                                                any(v == 'detected' for k_, v in g['edges'].items() if k_ in ('left', 'right')) else mid_x,
-                                               pos_y=pos_y), log=log)
+                                               pos_y=pos_y, angle=angle), log=log)
             AN[nr]['searched_again'] = True
             json.dump(AN[nr], open(tifs[nr] + '.analysis.json', 'w'), indent=1); np.save(tifs[nr] + '.samples.npy', SM[nr])
     lmap = fit_light_map(SM, W, H, log)

@@ -10,7 +10,8 @@ Per frame: half of the shots at time 4, the shots at time 16, the shots at time 
 time 4 (comparing the first and the last shot detects film movement during the series - the series is then repeated
 automatically). Raw YUYV frames from the camera are saved (uncompressed, about 0.3 GB per film frame) + frame.json.
 After saving: a quick check of the frame position on one shot (local) and a preview ROLL/preview.jpg,
-then a 1..10 s countdown to advance the film and the next frame.
+then a 1..10 s countdown to advance the film and the next frame. Edges that cannot be seen (a dark or thin frame
+whose borders merge with the film base) are guessed from the previous frames of the roll.
 
 Keys (in the terminal):  q - quit,  space/Enter - scan now,  p - pause/resume,
                          r - delete the last saved frame (the next scan saves it again)
@@ -33,6 +34,7 @@ SKIP = 6                     # frames dropped after the stream starts (the camer
 MOTION_PX = 1.0              # shift between the first and the last shot regarded as film movement
 ATTEMPTS = 3                 # how many times to repeat a series on movement
 FRAME_BYTES = WIDTH * HEIGHT * 2
+PRIOR_FRAMES = 8             # last frames with visible edges used as the expected frame position
 
 
 def series(shots):
@@ -123,21 +125,64 @@ def roll_frames(roll):
     return sorted(int(m.group(1)) for d in os.listdir(roll) if (m := re.fullmatch(r'frame_(\d{3})', d)))
 
 
+def expected_position(roll_dir, nr):
+    """Expected frame position from the last frames of the roll whose edges were detected (their frame.json): the rig
+    keeps the height and the angle of the film, the horizontal position depends on advancing by hand.
+    None if there is no such frame yet."""
+    rows, cols = [], []
+    for k in reversed([k for k in roll_frames(roll_dir) if k < nr]):
+        try:
+            g = json.load(open(os.path.join(roll_dir, f'frame_{k:03d}', 'frame.json')))['framing_check']
+            C = np.array(g['corners'], float); e = g['edges']; px = g['pxmm']
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        if e['top'] == e['bottom'] == 'detected' and len(rows) < PRIOR_FRAMES:
+            rows.append((C[:2, 1].mean(), C[2:, 1].mean(), g['angle'], np.hypot(*(C[3] - C[0])), px))
+        if e['left'] == e['right'] == 'detected' and len(cols) < PRIOR_FRAMES:
+            cols.append((C[:, 0].mean(), np.hypot(*(C[1] - C[0]))))
+        if len(rows) == len(cols) == PRIOR_FRAMES:
+            break
+    if not rows:
+        return None
+    # sizes in pixels are steadier than px/mm of single frames: one scale for the expected position
+    r = np.median(np.array(rows), 0); c = np.median(np.array(cols), 0) if cols else None; px = float(r[4])
+    return dict(pos_y=[float(r[0]), float(r[1])], angle=float(r[2]), centre_x=float(c[0]) if cols else None, pxmm=px,
+                size_mm=[float(c[1]) / px if cols else fg.FRAME_MM[0], float(r[3]) / px], frames=len(rows))
+
+
 def framing_check(path, cal, frame_dir, roll_dir, nr, log):
     """Quick check on ONE shot (time 4): position of the frame in the view + preview. Only information for
-    the operator - it changes nothing in the way frames are photographed."""
+    the operator - it changes nothing in the way frames are photographed. Edges that are not found are searched
+    again with the position of the previous frames and, if still not visible, placed there (guessed)."""
     from PIL import Image, ImageDraw
     F = yuyv.frames(path, WIDTH, HEIGHT); Y, U, V = yuyv.planes(F[0]); del F
     lin = camera.linearise(camera.decode(Y, U, V), cal)
     g = fg.find(lin, log=lambda m: None)
+    exp = expected_position(roll_dir, nr); used = False
+    if exp:
+        ys = np.array(g['corners'])[:, 1]; shift_y = max(abs(ys[:2].mean() - exp['pos_y'][0]), abs(ys[2:].mean() - exp['pos_y'][1]))
+        size_ok = all(abs(m * g['pxmm'] / (f * exp['pxmm']) - 1) < 0.015 for m, f in zip(g['size_mm'], exp['size_mm']))
+        if any(v != 'detected' for v in g['edges'].values()) or not size_ok or shift_y > g['pxmm']:
+            g = fg.find(lin, pxmm=exp['pxmm'], size_mm=exp['size_mm'], tol=0.015, centre_x=exp['centre_x'], pos_y=exp['pos_y'],
+                        angle=exp['angle'], log=lambda m: None)
+            used = True
     C = np.array(g['corners']); px = g['pxmm']
     x_lo = 0; x_hi = WIDTH - g['off_film']['columns'] if g['off_film']['columns'] else WIDTH
     ml = (min(C[0, 0], C[3, 0]) - x_lo) / px; mr = (x_hi - max(C[1, 0], C[2, 0])) / px
-    ed = g['edges']; unsure = [k for k, v in ed.items() if v != 'detected']
+    ed = g['edges']; guessed = [k for k, v in ed.items() if v != 'detected']
+    if not guessed:
+        how = ''
+    elif 'assumed' not in ed.values():
+        how = 'from the opposite edges and the frame size'
+    elif used:
+        how = f'from the previous frames ({exp["frames"]})'
+    else:
+        how = 'in the middle of the view (no previous frame with visible edges)'
     log(f'  framing: rotation {g["angle"]:+.2f}°, margin left {ml:+.1f} mm, right {mr:+.1f} mm'
-        + (f'  WARNING: invisible/uncertain edges: {", ".join(unsure)}' if unsure else ''))
+        + (f'  (edges not visible: {", ".join(guessed)} - position guessed {how})' if guessed else ''))
     if min(ml, mr) < 0.3:
-        log('  WARNING: the frame extends beyond the camera view - correct the film position and press r to scan it again')
+        log('  WARNING: the frame extends beyond the camera view' + (' (guessed position)' if 'left' in guessed or
+            'right' in guessed else '') + ' - correct the film position and press r to scan it again')
     # preview: inverted density, levels from inside the frame, outline of the detected frame
     k = 4; s = lin[::k, ::k].astype(np.float64); D = -np.log10(np.clip(s, 1e-4, None))
     x0, x1 = int(max(C[:, 0].min(), 0) / k), int(min(C[:, 0].max(), WIDTH) / k)
@@ -147,11 +192,13 @@ def framing_check(path, cal, frame_dir, roll_dir, nr, log):
     for c in range(3):
         lo, hi = np.percentile(inner[..., c], [0.5, 99.5]); out[..., c] = np.clip((D[..., c] - lo) / (hi - lo + 1e-6), 0, 1)
     im = Image.fromarray((out ** (1 / 1.5) * 255 + 0.5).astype(np.uint8)); dr = ImageDraw.Draw(im)
-    dr.polygon([tuple(p / k) for p in C], outline=(255, 40, 40)); dr.text((8, 8), f'frame {nr:03d}', fill=(255, 255, 0))
+    dr.polygon([tuple(p / k) for p in C], outline=(255, 160, 0) if guessed else (255, 40, 40))   # orange: guessed
+    dr.text((8, 8), f'frame {nr:03d}' + (' (position guessed)' if guessed else ''), fill=(255, 255, 0))
     im.save(os.path.join(frame_dir, 'preview.jpg'), quality=85)
     im.save(os.path.join(roll_dir, 'preview.jpg.tmp.jpg'), quality=85)
     os.replace(os.path.join(roll_dir, 'preview.jpg.tmp.jpg'), os.path.join(roll_dir, 'preview.jpg'))
-    return dict(corners=g['corners'], angle=g['angle'], edges=ed, margin_mm=[round(ml, 2), round(mr, 2)], pxmm=px)
+    return dict(corners=g['corners'], angle=g['angle'], edges=ed, margin_mm=[round(ml, 2), round(mr, 2)], pxmm=px,
+                expected=exp if used else None)
 
 
 def scan_frame(dev, roll_dir, nr, shots, cal, previous, log):

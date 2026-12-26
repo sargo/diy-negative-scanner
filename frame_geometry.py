@@ -10,6 +10,12 @@ The score of a candidate is the MEDIAN of the derivative along the line: the edg
 edges (with the rotation angle), then the left and right ones (perpendicular); candidates are paired by a distance
 matching the frame size. An invisible edge (outside the view or merged with the base, e.g. an underexposed border
 of the picture) is derived from the opposite one and the frame size.
+
+With an expected position (from other frames of the roll: centre_x, pos_y, angle) the search uses the expected
+angle and also accepts weaker edges close to the expected ones. A single top or bottom edge that does not agree with
+the expected film height is rejected (the rig keeps the height; the horizontal position depends on advancing by hand
+and the inter-frame gap test already rejects picture content). Edges that are still not found are placed at the
+expected position ('assumed') - the best guess for a dark or thin frame whose borders merge with the film base.
 """
 import numpy as np
 from scipy import ndimage as ndi
@@ -18,6 +24,7 @@ PERF_MM = 4.75
 FRAME_MM = (36.3, 24.35)
 RIG_PXMM = 71.9                 # measured on the rig (perforation pitch 341.4 px); used when the perforation is not visible
 S = 2                           # downscaling of the image used for edge search
+Y_TOL_MM = 0.6                  # with an expected position: max. difference of the film height from it
 
 
 def log_image(lin):
@@ -108,11 +115,13 @@ def _refine(G, pos, angle, axis, span):
     return float(pos)
 
 
-def _choose(cA, cB, size, lo, hi, expected, tol):
+def _choose(cA, cB, size, lo, hi, expected, tol, agree=0.1, strict=False):
     """Choice of a pair of frame edges (start, end) from candidates [(position, strength)]. size: expected frame size,
-    lo..hi: visible range, expected: expected centre (from other frames) or None.
+    lo..hi: visible range, expected: expected centre (from other frames) or None, agree: tolerance of the agreement
+    with it (fraction of size).
     Order of criteria: agreement with the expected centre; a pair of both edges before a single one; visible part
-    of the frame; edge strength."""
+    of the frame; edge strength. strict: a single edge that does not agree with the expected centre is rejected
+    (a pair of edges at the frame distance is kept). Without any hypothesis the frame is placed at the expected centre."""
     hyp = []
     for a, sa in cA:
         for b, sb in cB:
@@ -124,9 +133,11 @@ def _choose(cA, cB, size, lo, hi, expected, tol):
     def score(hp):
         a, b, sa, sb, s = hp
         vis = max(0.0, min(b, hi) - max(a, lo)) / size
-        agrees = expected is None or abs((a + b) / 2 - expected) < 0.1 * size
+        agrees = expected is None or abs((a + b) / 2 - expected) < agree * size
         return (agrees, sa == sb == 'detected', round(min(vis, 1.0), 1), s)
     hyp = [hp for hp in hyp if max(0.0, min(hp[1], hi) - max(hp[0], lo)) >= 0.5 * size]
+    if strict and expected is not None:
+        hyp = [hp for hp in hyp if score(hp)[0] or score(hp)[1]]
     if not hyp:
         c = expected if expected is not None else (lo + hi) / 2
         return c - size / 2, c + size / 2, 'assumed', 'assumed'
@@ -134,9 +145,11 @@ def _choose(cA, cB, size, lo, hi, expected, tol):
     return a, b, sa, sb
 
 
-def find(lin, pxmm=None, size_mm=FRAME_MM, tol=0.04, centre_x=None, pos_y=None, log=print):
-    """Returns a dict: corners (4x2, full resolution, order TL, TR, BR, BL), angle, pxmm, edge confidence,
-    candidates. centre_x / pos_y: expected position (from other frames of the roll) to resolve ambiguities."""
+def find(lin, pxmm=None, size_mm=FRAME_MM, tol=0.04, centre_x=None, pos_y=None, angle=None, log=print):
+    """Returns a dict: corners (4x2, full resolution, order TL, TR, BR, BL), angle, pxmm, edge confidence
+    ('detected' / 'derived' from the opposite edge / 'assumed' at the expected position), candidates.
+    centre_x, pos_y (y of the top and bottom edge), angle: expected position from other frames of the roll, full
+    resolution; used to resolve ambiguities and to place edges that cannot be seen."""
     H, W, _ = lin.shape
     L = log_image(lin); h, w = L.shape
     pp, strip = perforation_scale(L, H, W)
@@ -149,25 +162,39 @@ def find(lin, pxmm=None, size_mm=FRAME_MM, tol=0.04, centre_x=None, pos_y=None, 
     mc_d = ndi.binary_dilation(mc, iterations=8); mr_d = ndi.binary_dilation(mr, iterations=8)
     sx[:, mc_d] = 0; sy[mr_d, :] = 0; gx[:, mc_d] = 0; gy[mr_d, :] = 0
     cols_ok = np.where(~mc)[0]; x_min, x_max = (cols_ok.min(), cols_ok.max()) if len(cols_ok) else (0, w - 1)
-    # --- horizontal edges: middle 50 % of the width, angles -1..1°
+    angle_expected = angle
+
+    def weak(prof, thr_lo, cands, centre, win):
+        """Candidates with weaker peaks (thr_lo) within +-win of an expected edge, added to the strong ones."""
+        extra = [(q + 2, s) for q, s in _peaks(prof, thr_lo, 5) if abs(q + 2 - centre) < win]
+        return cands + [c for c in extra if all(abs(c[0] - d[0]) > 2 for d in cands)]
+    # --- horizontal edges: middle 50 % of the width, angles -1..1° (or the expected angle)
     xr = (int(0.25 * w), int(0.75 * w)); ys = np.arange(2, h - 2, dtype=float)
-    best = None
-    for angle in np.arange(-1.0, 1.0001, 0.1):
-        top = _median_along(-sy, ys, angle, 'h', xr); bot = _median_along(sy, ys, angle, 'h', xr)
-        sc = np.sort(np.concatenate([top, bot]))[-1]
-        if best is None or sc > best[0]: best = (sc, angle)
-    # more precisely around the best angle
-    for angle in np.arange(best[1] - 0.1, best[1] + 0.1001, 0.02):
-        top = _median_along(-sy, ys, angle, 'h', xr); bot = _median_along(sy, ys, angle, 'h', xr)
-        sc = top.max() + bot.max()
-        if best is None or len(best) == 2 or sc > best[2]: best = (best[0], angle, sc)
-    angle = best[1]
+    if angle_expected is None:
+        best = None
+        for angle in np.arange(-1.0, 1.0001, 0.1):
+            top = _median_along(-sy, ys, angle, 'h', xr); bot = _median_along(sy, ys, angle, 'h', xr)
+            sc = np.sort(np.concatenate([top, bot]))[-1]
+            if best is None or sc > best[0]: best = (sc, angle)
+        # more precisely around the best angle
+        for angle in np.arange(best[1] - 0.1, best[1] + 0.1001, 0.02):
+            top = _median_along(-sy, ys, angle, 'h', xr); bot = _median_along(sy, ys, angle, 'h', xr)
+            sc = top.max() + bot.max()
+            if best is None or len(best) == 2 or sc > best[2]: best = (best[0], angle, sc)
+        angle = best[1]
+    else:                               # the rig keeps the angle: a dark frame would only give the angle of its content
+        angle = float(angle_expected)
     top = _median_along(-sy, ys, angle, 'h', xr); bot = _median_along(sy, ys, angle, 'h', xr)
     noise = 1.4826 * np.median(np.abs(np.concatenate([top, bot]) - np.median(np.concatenate([top, bot]))))
     thr = max(6 * noise, 0.006)
     cT = [(y + 2, s) for y, s in _peaks(top, thr, 5) if y + 2 < 0.45 * h]
     cB = [(y + 2, s) for y, s in _peaks(bot, thr, 5) if y + 2 > 0.55 * h]
-    yT, yB, sTop, sBot = _choose(cT, cB, hk, 0, h, None if pos_y is None else (pos_y[0] + pos_y[1]) / 2 / S, tol)
+    agree_y = 0.1
+    if pos_y is not None:               # the rig keeps the film height: weaker edges close to the expected ones
+        thr_lo = max(3 * noise, 0.004); win = Y_TOL_MM * pxmm / S; agree_y = win / hk
+        cT = weak(top, thr_lo, cT, pos_y[0] / S, win); cB = weak(bot, thr_lo, cB, pos_y[1] / S, win)
+    yT, yB, sTop, sBot = _choose(cT, cB, hk, 0, h, None if pos_y is None else (pos_y[0] + pos_y[1]) / 2 / S, tol, agree_y,
+                                 strict=pos_y is not None)
     conf = dict(top=sTop, bottom=sBot)
     # angle more precisely: position of the detected horizontal edges in 12 column blocks -> line (robust regression)
     slopes = []; xcH = (xr[0] + xr[1]) / 2
@@ -189,19 +216,31 @@ def find(lin, pxmm=None, size_mm=FRAME_MM, tol=0.04, centre_x=None, pos_y=None, 
             slopes.append(q[0])
     if slopes:
         angle = float(np.degrees(np.arctan(np.mean(slopes))))
-    # --- vertical edges: perpendicular, rows inside the frame
-    yr = (int(yT + 0.08 * hk), int(yB - 0.08 * hk)); xs = np.arange(2, w - 2, dtype=float)
+    elif angle_expected is None and 'detected' not in (sTop, sBot):
+        angle = 0.0                     # no horizontal edge: the searched angle was only that of the picture content
+    # --- vertical edges: perpendicular, rows inside the frame (and inside the view)
+    yr = (int(max(yT + 0.08 * hk, 0)), int(min(yB - 0.08 * hk, h)))
+    if yr[1] - yr[0] < 0.3 * hk:        # the frame is (almost) out of the view vertically: use the middle of the view
+        yr = (int(0.3 * h), int(0.7 * h))
+    xs = np.arange(2, w - 2, dtype=float)
     left = _median_along(-sx, xs, angle, 'v', yr); right = _median_along(sx, xs, angle, 'v', yr)
     noise = 1.4826 * np.median(np.abs(np.concatenate([left, right]) - np.median(np.concatenate([left, right]))))
     thr = max(4 * noise, 0.003)        # lower than for horizontal edges: candidates are filtered by the gap test anyway
     cL = [(x + 2, s) for x, s in _peaks(left, thr, 5)]; cR = [(x + 2, s) for x, s in _peaks(right, thr, 5)]
+    if centre_x is not None:            # weaker edges close to the expected ones (the film is advanced by hand)
+        thr_lo = max(2 * noise, 0.002); win = 2.0 * pxmm / S
+        cL = weak(left, thr_lo, cL, (centre_x / S) - wk / 2, win); cR = weak(right, thr_lo, cR, (centre_x / S) + wk / 2, win)
     # base level from the film-border strips above and below the frame -> a vertical edge candidate must have
     # an inter-frame gap (uniform base) on its outer side; picture content drops out, frame edges (also of the
     # neighbouring frames) remain
     t_ = np.tan(np.radians(angle)); xx_ = np.arange(xr[0], xr[1]); m_ = 0.12 * pxmm / S; M_ = 0.45 * pxmm / S
-    stT = [L[int(yT + t_ * (x - (xr[0] + xr[1]) / 2) - M_):int(yT + t_ * (x - (xr[0] + xr[1]) / 2) - m_), x] for x in xx_[::4]]
-    stB = [L[int(yB + t_ * (x - (xr[0] + xr[1]) / 2) + m_):int(yB + t_ * (x - (xr[0] + xr[1]) / 2) + M_), x] for x in xx_[::4]]
-    v_ = np.concatenate([p for p in stT + stB if p.size])
+
+    def column(x, y0, y1):              # part of a column inside the image (no wrap-around of negative indices)
+        y0, y1 = int(max(y0, 0)), int(min(y1, h))
+        return L[y0:y1, x] if y1 > y0 else L[:0, x]
+    stT = [column(x, yT + t_ * (x - (xr[0] + xr[1]) / 2) - M_, yT + t_ * (x - (xr[0] + xr[1]) / 2) - m_) for x in xx_[::4]]
+    stB = [column(x, yB + t_ * (x - (xr[0] + xr[1]) / 2) + m_, yB + t_ * (x - (xr[0] + xr[1]) / 2) + M_) for x in xx_[::4]]
+    v_ = np.concatenate(stT + stB)
     Lb = float(np.median(v_)) if v_.size > 100 else None
 
     def gap(x, side):
@@ -210,6 +249,7 @@ def find(lin, pxmm=None, size_mm=FRAME_MM, tol=0.04, centre_x=None, pos_y=None, 
         x0, x1 = int(max(x0, 0)), int(min(x1, w))
         if x1 - x0 < 3 or mc[x0:x1].any(): return False
         blk = L[yr[0]:yr[1], x0:x1]
+        if blk.size < 20: return False
         return bool(np.median(np.abs(blk - Lb)) < 0.03 and np.percentile(np.abs(blk - Lb), 80) < 0.06)
     cL = [(x, s_) for x, s_ in cL if gap(x, -1)]; cR = [(x, s_) for x, s_ in cR if gap(x, +1)]
     xL, xR, sL, sR = _choose(cL, cR, wk, x_min, x_max + 1, None if centre_x is None else centre_x / S, tol)
