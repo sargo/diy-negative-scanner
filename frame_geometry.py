@@ -1,0 +1,242 @@
+"""Position of a 135 frame in the camera view on the film-advance rig (local, no external services).
+
+Rig assumptions: the film runs horizontally, the perforation (if visible) is at the top and bottom of the camera
+view, the frame is almost unrotated (up to ±1°) and shifted mainly left/right.
+
+Method: a log-brightness image (mean of log R, G, B) downscaled 2x and median filtered. A frame edge is a long
+straight line along which the transition bright film base -> denser image has the same sign in most columns (rows).
+The score of a candidate is the MEDIAN of the derivative along the line: the edges of the perforation holes (about
+40 % of the length) and random edges of the picture content give a median close to zero. First the top and bottom
+edges (with the rotation angle), then the left and right ones (perpendicular); candidates are paired by a distance
+matching the frame size. An invisible edge (outside the view or merged with the base, e.g. an underexposed border
+of the picture) is derived from the opposite one and the frame size.
+"""
+import numpy as np
+from scipy import ndimage as ndi
+
+PERF_MM = 4.75
+FRAME_MM = (36.3, 24.35)
+RIG_PXMM = 71.9                 # measured on the rig (perforation pitch 341.4 px); used when the perforation is not visible
+S = 2                           # downscaling of the image used for edge search
+
+
+def log_image(lin):
+    H, W, _ = lin.shape
+    L = np.log10(np.clip(lin[:H - H % S, :W - W % S], 1e-4, None)).mean(-1)
+    L = L.reshape(H // S, S, W // S, S).mean((1, 3))
+    return ndi.median_filter(L, 3)
+
+
+def perforation_scale(L, H, W):
+    """px/mm from the perforation pitch (autocorrelation of the column profile in the strips with holes); None if not visible."""
+    h, w = L.shape
+    rowp90 = np.percentile(L, 90, axis=1); rowmed = np.median(L, axis=1)
+    strip = (rowp90 - rowmed) > 0.12                    # rows where some pixels are much brighter (holes)
+    strip[int(0.3 * h):int(0.7 * h)] = False
+    if strip.sum() < 10:
+        return None, strip
+    prof = L[strip].mean(0); prof = prof - ndi.uniform_filter1d(prof, 401 // S)
+    ac = np.correlate(prof, prof, 'full')[len(prof) - 1:]; ac /= ac[0]
+    lo, hi = int(PERF_MM * 55 / S), int(PERF_MM * 95 / S)
+    k = lo + int(np.argmax(ac[lo:hi]))
+    if ac[k] < 0.3:
+        return None, strip
+    # more precisely: positions of the maxima of multiples (1..5 periods) - median
+    ests = []
+    for m in range(1, 6):
+        c = m * k; a0, a1 = max(1, c - 6), min(len(ac) - 2, c + 6)
+        if a1 <= a0: break
+        j = a0 + int(np.argmax(ac[a0:a1]))
+        y0, y1, y2 = ac[j - 1:j + 2]; d = 0.5 * (y0 - y2) / (y0 - 2 * y1 + y2 + 1e-12)
+        ests.append((j + d) / m)
+    return float(np.median(ests)) * S / PERF_MM, strip
+
+
+def _median_along(G, pos, angle, axis, span, step=3):
+    """Median of G along lines: axis='h' -> y = pos + tan(angle)*(x - xc) for x in span; 'v' -> analogously."""
+    h, w = G.shape; t = np.tan(np.radians(angle))
+    if axis == 'h':
+        xs = np.arange(span[0], span[1], step, dtype=float); xc = (span[0] + span[1]) / 2
+        yy = pos[:, None] + t * (xs[None, :] - xc); xx = np.broadcast_to(xs, yy.shape)
+    else:
+        ys = np.arange(span[0], span[1], step, dtype=float); yc = (span[0] + span[1]) / 2
+        xx = pos[:, None] - t * (ys[None, :] - yc); yy = np.broadcast_to(ys, xx.shape)
+    v = ndi.map_coordinates(G, [yy.ravel(), xx.ravel()], order=1, mode='nearest').reshape(yy.shape)
+    return np.median(v, 1)
+
+
+def _peaks(p, thr, spacing):
+    """Local maxima of a profile above the threshold (sub-pixel)."""
+    out = []
+    for i in range(1, len(p) - 1):
+        if p[i] >= thr and p[i] == p[max(0, i - spacing):i + spacing + 1].max():
+            d = 0.5 * (p[i - 1] - p[i + 1]) / (p[i - 1] - 2 * p[i] + p[i + 1] + 1e-12)
+            out.append((i + float(np.clip(d, -0.5, 0.5)), float(p[i])))
+    return out
+
+
+def _step(L, axis):
+    """Difference of mean brightness on both sides (windows 2..6 px of the downscaled image): positive when further
+    (down / right) is brighter. A wider base than the gradient - weak edges (thin image near the frame border)
+    stand out better from noise."""
+    a = 0 if axis == 'h' else 1
+    m = ndi.uniform_filter1d(L, 5, axis=a)
+    return np.roll(m, -4, axis=a) - np.roll(m, 4, axis=a)
+
+
+def off_film(L):
+    """Dark strips at the border of the camera view (part of the rig, not film): column and row masks."""
+    h, w = L.shape; ref = np.median(L)
+    col = np.median(L, 0) < ref - 0.6; row = np.median(L, 1) < ref - 0.6
+    mc = np.zeros(w, bool); mr = np.zeros(h, bool)
+    for m, out in ((col, mc), (row, mr)):
+        n = len(m); i = 0
+        while i < n and m[i]: out[i] = True; i += 1
+        i = n - 1
+        while i >= 0 and m[i]: out[i] = True; i -= 1
+    return mc, mr
+
+
+def _refine(G, pos, angle, axis, span):
+    """Edge position from the narrow gradient (median along the line) within +-4 px."""
+    p = pos + np.arange(-4, 4.01, 0.5)
+    v = _median_along(G, p, angle, axis, span)
+    i = int(np.argmax(v))
+    if 0 < i < len(v) - 1:
+        d = 0.5 * (v[i - 1] - v[i + 1]) / (v[i - 1] - 2 * v[i] + v[i + 1] + 1e-12)
+        return float(p[i] + 0.5 * np.clip(d, -1, 1))
+    return float(pos)
+
+
+def _choose(cA, cB, size, lo, hi, expected, tol):
+    """Choice of a pair of frame edges (start, end) from candidates [(position, strength)]. size: expected frame size,
+    lo..hi: visible range, expected: expected centre (from other frames) or None.
+    Order of criteria: agreement with the expected centre; a pair of both edges before a single one; visible part
+    of the frame; edge strength."""
+    hyp = []
+    for a, sa in cA:
+        for b, sb in cB:
+            d = (b - a) / size - 1
+            if abs(d) < tol: hyp.append((a, b, 'detected', 'detected', (sa + sb) * (1 - 0.5 * abs(d) / tol)))
+    hyp += [(a, a + size, 'detected', 'derived', sa) for a, sa in cA]
+    hyp += [(b - size, b, 'derived', 'detected', sb) for b, sb in cB]
+
+    def score(hp):
+        a, b, sa, sb, s = hp
+        vis = max(0.0, min(b, hi) - max(a, lo)) / size
+        agrees = expected is None or abs((a + b) / 2 - expected) < 0.1 * size
+        return (agrees, sa == sb == 'detected', round(min(vis, 1.0), 1), s)
+    hyp = [hp for hp in hyp if max(0.0, min(hp[1], hi) - max(hp[0], lo)) >= 0.5 * size]
+    if not hyp:
+        c = expected if expected is not None else (lo + hi) / 2
+        return c - size / 2, c + size / 2, 'assumed', 'assumed'
+    a, b, sa, sb, _ = max(hyp, key=score)
+    return a, b, sa, sb
+
+
+def find(lin, pxmm=None, size_mm=FRAME_MM, tol=0.04, centre_x=None, pos_y=None, log=print):
+    """Returns a dict: corners (4x2, full resolution, order TL, TR, BR, BL), angle, pxmm, edge confidence,
+    candidates. centre_x / pos_y: expected position (from other frames of the roll) to resolve ambiguities."""
+    H, W, _ = lin.shape
+    L = log_image(lin); h, w = L.shape
+    pp, strip = perforation_scale(L, H, W)
+    px_source = 'perforation' if pp else 'rig constant'
+    pxmm = pxmm or pp or RIG_PXMM
+    wk, hk = size_mm[0] * pxmm / S, size_mm[1] * pxmm / S
+    gy = ndi.gaussian_filter(L, 1.0, order=(1, 0)); gx = ndi.gaussian_filter(L, 1.0, order=(0, 1))
+    sy = _step(L, 'h'); sx = _step(L, 'v')
+    mc, mr = off_film(L)
+    mc_d = ndi.binary_dilation(mc, iterations=8); mr_d = ndi.binary_dilation(mr, iterations=8)
+    sx[:, mc_d] = 0; sy[mr_d, :] = 0; gx[:, mc_d] = 0; gy[mr_d, :] = 0
+    cols_ok = np.where(~mc)[0]; x_min, x_max = (cols_ok.min(), cols_ok.max()) if len(cols_ok) else (0, w - 1)
+    # --- horizontal edges: middle 50 % of the width, angles -1..1°
+    xr = (int(0.25 * w), int(0.75 * w)); ys = np.arange(2, h - 2, dtype=float)
+    best = None
+    for angle in np.arange(-1.0, 1.0001, 0.1):
+        top = _median_along(-sy, ys, angle, 'h', xr); bot = _median_along(sy, ys, angle, 'h', xr)
+        sc = np.sort(np.concatenate([top, bot]))[-1]
+        if best is None or sc > best[0]: best = (sc, angle)
+    # more precisely around the best angle
+    for angle in np.arange(best[1] - 0.1, best[1] + 0.1001, 0.02):
+        top = _median_along(-sy, ys, angle, 'h', xr); bot = _median_along(sy, ys, angle, 'h', xr)
+        sc = top.max() + bot.max()
+        if best is None or len(best) == 2 or sc > best[2]: best = (best[0], angle, sc)
+    angle = best[1]
+    top = _median_along(-sy, ys, angle, 'h', xr); bot = _median_along(sy, ys, angle, 'h', xr)
+    noise = 1.4826 * np.median(np.abs(np.concatenate([top, bot]) - np.median(np.concatenate([top, bot]))))
+    thr = max(6 * noise, 0.006)
+    cT = [(y + 2, s) for y, s in _peaks(top, thr, 5) if y + 2 < 0.45 * h]
+    cB = [(y + 2, s) for y, s in _peaks(bot, thr, 5) if y + 2 > 0.55 * h]
+    yT, yB, sTop, sBot = _choose(cT, cB, hk, 0, h, None if pos_y is None else (pos_y[0] + pos_y[1]) / 2 / S, tol)
+    conf = dict(top=sTop, bottom=sBot)
+    # angle more precisely: position of the detected horizontal edges in 12 column blocks -> line (robust regression)
+    slopes = []; xcH = (xr[0] + xr[1]) / 2
+    for y0, G, st in ((yT, -gy, sTop), (yB, gy, sBot)):
+        if st != 'detected': continue
+        bx, by = [], []
+        for c0 in np.linspace(max(x_min, 0.15 * w), min(x_max, 0.85 * w) - 0.06 * w, 12):
+            c1 = c0 + 0.06 * w; yc = y0 + np.tan(np.radians(angle)) * ((c0 + c1) / 2 - xcH)
+            p = yc + np.arange(-5, 5.01, 0.5); v = _median_along(G, p, 0.0, 'h', (int(c0), int(c1)), step=2)
+            i = int(np.argmax(v))
+            if 0 < i < len(v) - 1 and v[i] > 0:
+                d = 0.5 * (v[i - 1] - v[i + 1]) / (v[i - 1] - 2 * v[i] + v[i + 1] + 1e-12)
+                bx.append((c0 + c1) / 2); by.append(p[i] + 0.5 * np.clip(d, -1, 1))
+        if len(bx) >= 6:
+            bx, by = np.array(bx), np.array(by); k = np.ones(len(bx), bool)
+            for _ in range(3):
+                q = np.polyfit(bx[k], by[k], 1); e = by - np.polyval(q, bx)
+                k = np.abs(e) < max(1.0, 2.5 * np.std(e[k]))
+            slopes.append(q[0])
+    if slopes:
+        angle = float(np.degrees(np.arctan(np.mean(slopes))))
+    # --- vertical edges: perpendicular, rows inside the frame
+    yr = (int(yT + 0.08 * hk), int(yB - 0.08 * hk)); xs = np.arange(2, w - 2, dtype=float)
+    left = _median_along(-sx, xs, angle, 'v', yr); right = _median_along(sx, xs, angle, 'v', yr)
+    noise = 1.4826 * np.median(np.abs(np.concatenate([left, right]) - np.median(np.concatenate([left, right]))))
+    thr = max(4 * noise, 0.003)        # lower than for horizontal edges: candidates are filtered by the gap test anyway
+    cL = [(x + 2, s) for x, s in _peaks(left, thr, 5)]; cR = [(x + 2, s) for x, s in _peaks(right, thr, 5)]
+    # base level from the film-border strips above and below the frame -> a vertical edge candidate must have
+    # an inter-frame gap (uniform base) on its outer side; picture content drops out, frame edges (also of the
+    # neighbouring frames) remain
+    t_ = np.tan(np.radians(angle)); xx_ = np.arange(xr[0], xr[1]); m_ = 0.12 * pxmm / S; M_ = 0.45 * pxmm / S
+    stT = [L[int(yT + t_ * (x - (xr[0] + xr[1]) / 2) - M_):int(yT + t_ * (x - (xr[0] + xr[1]) / 2) - m_), x] for x in xx_[::4]]
+    stB = [L[int(yB + t_ * (x - (xr[0] + xr[1]) / 2) + m_):int(yB + t_ * (x - (xr[0] + xr[1]) / 2) + M_), x] for x in xx_[::4]]
+    v_ = np.concatenate([p for p in stT + stB if p.size])
+    Lb = float(np.median(v_)) if v_.size > 100 else None
+
+    def gap(x, side):
+        if Lb is None: return True
+        x0, x1 = (x - 0.9 * pxmm / S, x - 0.15 * pxmm / S) if side < 0 else (x + 0.15 * pxmm / S, x + 0.9 * pxmm / S)
+        x0, x1 = int(max(x0, 0)), int(min(x1, w))
+        if x1 - x0 < 3 or mc[x0:x1].any(): return False
+        blk = L[yr[0]:yr[1], x0:x1]
+        return bool(np.median(np.abs(blk - Lb)) < 0.03 and np.percentile(np.abs(blk - Lb), 80) < 0.06)
+    cL = [(x, s_) for x, s_ in cL if gap(x, -1)]; cR = [(x, s_) for x, s_ in cR if gap(x, +1)]
+    xL, xR, sL, sR = _choose(cL, cR, wk, x_min, x_max + 1, None if centre_x is None else centre_x / S, tol)
+    conf.update(left=sL, right=sR)
+    # exact position of the detected edges from the narrow gradient
+    if conf['top'] == 'detected': yT = _refine(-gy, yT, angle, 'h', xr)
+    if conf['bottom'] == 'detected': yB = _refine(gy, yB, angle, 'h', xr)
+    if conf['left'] == 'detected': xL = _refine(-gx, xL, angle, 'v', yr)
+    if conf['right'] == 'detected': xR = _refine(gx, xR, angle, 'v', yr)
+    if conf['left'] == 'derived': xL = xR - wk
+    if conf['right'] == 'derived': xR = xL + wk
+    if conf['top'] == 'derived': yT = yB - hk
+    if conf['bottom'] == 'derived': yB = yT + hk
+    # --- corners: intersections of the lines (full resolution, centre of the downscaled pixel)
+    t = np.tan(np.radians(angle)); xcH = (xr[0] + xr[1]) / 2; ycV = (yr[0] + yr[1]) / 2
+
+    def intersect(yh, xv):   # y = yh + t*(x - xcH), x = xv - t*(y - ycV)
+        x = (xv - t * (yh - t * xcH - ycV)) / (1 + t * t); y = yh + t * (x - xcH)
+        return [(x + 0.5) * S - 0.5, (y + 0.5) * S - 0.5]
+    C = np.array([intersect(yT, xL), intersect(yT, xR), intersect(yB, xR), intersect(yB, xL)])
+    wmm = np.hypot(*(C[1] - C[0])) / pxmm; hmm = np.hypot(*(C[3] - C[0])) / pxmm
+    out = dict(corners=C.tolist(), angle=float(angle), pxmm=float(pxmm), pxmm_source=px_source, edges=conf,
+               size_mm=[float(wmm), float(hmm)],
+               perforation_rows=[int(np.where(strip)[0].min() * S), int(np.where(strip)[0].max() * S)] if strip.any() else None,
+               off_film=dict(columns=int(mc.sum() * S), rows=int(mr.sum() * S)),
+               candidates=dict(top=[[y * S, s] for y, s in cT], bottom=[[y * S, s] for y, s in cB],
+                               left=[[x * S, s] for x, s in cL], right=[[x * S, s] for x, s in cR]))
+    log(f'  frame: angle {angle:+.2f}°, {wmm:.2f} x {hmm:.2f} mm, px/mm {pxmm:.2f} ({px_source}); '
+        f'edges: ' + ', '.join(f'{k} {v}' for k, v in conf.items()))
+    return out

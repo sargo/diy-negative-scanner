@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+# raw camera data and temporary files
+*.yuyv
+*.f32
+*.raw
