@@ -58,33 +58,47 @@ def _warp(args):
     out += [ndi.map_coordinates(C, c, order=1, mode='nearest', output=np.float32) for C in (U, V)]
     return out
 
+MIN_TILES = 20     # fewer tiles with texture: the frame cannot be registered
+
 def params_for(F, max_res=0.35, log=print):
-    """Registration parameters of all frames to a common reference (the frame closest to the median position)."""
+    """Registration parameters of all frames to a common reference (the frame closest to the median position).
+    Frames without enough texture (e.g. a long time with almost everything clipped) get residual inf and are not
+    used; if no frame can be registered, `use` is empty."""
     n = len(F)
     Ys = [ndi.gaussian_filter(yuyv.planes(F[k])[0], 1.2) for k in range(n)]
     H, W = Ys[0].shape; sh = []
+    zero = lambda: np.zeros(DEG_Y + 3)
     for k in range(n):
-        P = tile_shifts(Ys[0], Ys[k], T=160, ny=16, nx=6, marg=90); sh.append(np.median(P[:, 2:4], 0))
-    sh = np.array(sh); refk = int(np.argmin(np.hypot(*(sh - np.median(sh, 0)).T)))
+        P = tile_shifts(Ys[0], Ys[k], T=160, ny=16, nx=6, marg=90)
+        sh.append(np.median(P[:, 2:4], 0) if len(P) >= MIN_TILES else (np.nan, np.nan))
+    sh = np.array(sh)
+    if np.isnan(sh[:, 0]).all():
+        log(f'  registration: not possible (too little texture, e.g. clipped); used 0/{n}')
+        return [(k, zero(), zero(), np.inf, 0) for k in range(n)], []
+    refk = int(np.nanargmin(np.hypot(*(sh - np.nanmedian(sh, 0)).T)))
     params = []
     for k in range(n):
         if k == refk:
-            params.append((k, np.zeros(DEG_Y + 3), np.zeros(DEG_Y + 3), 0.0, 999)); continue
-        P = tile_shifts(Ys[refk], Ys[k], T=160, ny=16, nx=6, marg=90); qx, qy, r, kk = fit_field(P, H, W); params.append((k, qx, qy, r, kk))
+            params.append((k, zero(), zero(), 0.0, 999)); continue
+        P = tile_shifts(Ys[refk], Ys[k], T=160, ny=16, nx=6, marg=90)
+        if len(P) < MIN_TILES:
+            params.append((k, zero(), zero(), np.inf, len(P))); continue
+        qx, qy, r, kk = fit_field(P, H, W); params.append((k, qx, qy, r, kk))
     use = [p for p in params if p[3] <= max_res and p[4] >= 40]
-    log(f'  registration: reference frame {refk}; shifts up to {np.abs(sh - sh[refk]).max():.1f} px; '
+    log(f'  registration: reference frame {refk}; shifts up to {np.nanmax(np.abs(sh - sh[refk])):.1f} px; '
         f'median residual {np.median([p[3] for p in params if p[0] != refk]):.2f} px; used {len(use)}/{n}')
     return params, use
 
-def warp_planes(planes, qx, qy):
-    """Warps ready full-resolution planes with the same shift field as _warp."""
+def warp_planes(planes, qx, qy, order=None):
+    """Warps ready full-resolution planes with the same shift field as _warp. order: spline order for all planes
+    (default: 3 for the first plane - luminance - and 1 for the others - chroma)."""
     H, W = planes[0].shape
     yy = np.arange(H, dtype=np.float32)[:, None]; xx = np.arange(W, dtype=np.float32)[None, :]
     Yn = (yy - H / 2) / H; Xn = (xx - W / 2) / W
     sx = xx + sum(qx[i] * Yn ** i for i in range(DEG_Y + 1)) + qx[DEG_Y + 1] * Xn + qx[DEG_Y + 2] * Xn * Yn
     sy = yy + sum(qy[i] * Yn ** i for i in range(DEG_Y + 1)) + qy[DEG_Y + 1] * Xn + qy[DEG_Y + 2] * Xn * Yn
     c = [np.broadcast_to(sy, (H, W)), np.broadcast_to(sx, (H, W))]
-    return [ndi.map_coordinates(pl, c, order=3 if i == 0 else 1, mode='nearest', output=np.float32) for i, pl in enumerate(planes)]
+    return [ndi.map_coordinates(pl, c, order=order or (3 if i == 0 else 1), mode='nearest', output=np.float32) for i, pl in enumerate(planes)]
 
 def average(F, use, workers=8):
     """Mean Y, U, V (U, V at full width) of the warped frames `use`."""

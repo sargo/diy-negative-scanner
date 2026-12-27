@@ -53,8 +53,9 @@ def merge(files, times, cal, log=print, workers=8):
         # single-frame noise (difference of two frames in smooth areas)
         y0 = yuyv.planes(F[use[0][0]])[0]; y1 = yuyv.planes(F[use[1][0]])[0] if len(use) > 1 else y0
         del F
+        res = [p[3] for p in params if np.isfinite(p[3])]        # inf: frame without texture to register on
         info['series'].append(dict(time=t, frames=len(params), used=len(use),
-                                   residual_px=round(float(np.median([p[3] for p in params])), 3),
+                                   residual_px=round(float(np.median(res)), 3) if res else None,
                                    max_shift_px=round(float(max(np.hypot(p[1][0], p[2][0]) for p in params)), 2),
                                    unregistered=unregistered))
         if len(Ys) == 0:

@@ -22,7 +22,8 @@ from scipy import ndimage as ndi
 
 PERF_MM = 4.75
 FRAME_MM = (36.3, 24.35)
-RIG_PXMM = 71.9                 # measured on the rig (perforation pitch 341.4 px); used when the perforation is not visible
+RIG_PXMM = 71.9                 # SV205 on the rig (perforation pitch 341.4 px): expected scale of the view - the
+                                # perforation search covers 0.75-1.35x of it; used when the perforation is not visible
 S = 2                           # downscaling of the image used for edge search
 Y_TOL_MM = 0.6                  # with an expected position: max. difference of the film height from it
 
@@ -34,17 +35,30 @@ def log_image(lin):
     return ndi.median_filter(L, 3)
 
 
-def perforation_scale(L, H, W):
-    """px/mm from the perforation pitch (autocorrelation of the column profile in the strips with holes); None if not visible."""
-    h, w = L.shape
-    rowp90 = np.percentile(L, 90, axis=1); rowmed = np.median(L, axis=1)
-    strip = (rowp90 - rowmed) > 0.12                    # rows where some pixels are much brighter (holes)
+def perforation_scale(L, rig_pxmm=RIG_PXMM, off_rows=None, off_cols=None):
+    """px/mm from the perforation pitch; None if not visible. Rows with holes: their brightness profile has a strong
+    periodic component with a pitch of 0.75-1.35x the expected one (share of the row power in the strongest frequency
+    > 0.2; picture rows have < 0.1), outside the middle of the view and outside off-film rows (the glow of the holes
+    in the dark rig has the same pitch). Mean profile of these rows -> autocorrelation -> pitch. Only the columns of
+    the film (without off-film columns and one pitch next to them) are used."""
+    h = L.shape[0]
+    lo, hi = int(PERF_MM * 0.75 * rig_pxmm / S), int(np.ceil(PERF_MM * 1.35 * rig_pxmm / S))
+    cols = np.flatnonzero(~off_cols) if off_cols is not None and not off_cols.all() else np.arange(L.shape[1])
+    x0, x1 = (cols[0] + hi, cols[-1] + 1 - hi) if off_cols is not None and off_cols.any() else (cols[0], cols[-1] + 1)
+    if x1 - x0 < 4 * hi:
+        return None, np.zeros(h, bool)
+    L = L[:, x0:x1]; w = L.shape[1]
+    P = L - ndi.uniform_filter1d(L, 2 * hi + 1, axis=1)
+    F = np.abs(np.fft.rfft(P * np.hanning(w), axis=1)) ** 2; f = np.fft.rfftfreq(w)
+    band = (f > 1 / hi) & (f < 1 / lo)
+    strip = F[:, band].max(1) / (F[:, 1:].sum(1) + 1e-12) > 0.2
     strip[int(0.3 * h):int(0.7 * h)] = False
-    if strip.sum() < 10:
+    if off_rows is not None:
+        strip &= ~off_rows
+    if strip.sum() < 10 or hi >= w // 2:
         return None, strip
-    prof = L[strip].mean(0); prof = prof - ndi.uniform_filter1d(prof, 401 // S)
+    prof = P[strip].mean(0)
     ac = np.correlate(prof, prof, 'full')[len(prof) - 1:]; ac /= ac[0]
-    lo, hi = int(PERF_MM * 55 / S), int(PERF_MM * 95 / S)
     k = lo + int(np.argmax(ac[lo:hi]))
     if ac[k] < 0.3:
         return None, strip
@@ -145,20 +159,22 @@ def _choose(cA, cB, size, lo, hi, expected, tol, agree=0.1, strict=False):
     return a, b, sa, sb
 
 
-def find(lin, pxmm=None, size_mm=FRAME_MM, tol=0.04, centre_x=None, pos_y=None, angle=None, log=print):
+def find(lin, pxmm=None, size_mm=FRAME_MM, tol=0.04, centre_x=None, pos_y=None, angle=None, rig_pxmm=RIG_PXMM,
+         log=print):
     """Returns a dict: corners (4x2, full resolution, order TL, TR, BR, BL), angle, pxmm, edge confidence
     ('detected' / 'derived' from the opposite edge / 'assumed' at the expected position), candidates.
     centre_x, pos_y (y of the top and bottom edge), angle: expected position from other frames of the roll, full
-    resolution; used to resolve ambiguities and to place edges that cannot be seen."""
+    resolution; used to resolve ambiguities and to place edges that cannot be seen. rig_pxmm: expected scale of the
+    camera (perforation search range, fallback when the perforation is not visible)."""
     H, W, _ = lin.shape
     L = log_image(lin); h, w = L.shape
-    pp, strip = perforation_scale(L, H, W)
+    mc, mr = off_film(L)
+    pp, strip = perforation_scale(L, rig_pxmm, mr, mc)
     px_source = 'perforation' if pp else 'rig constant'
-    pxmm = pxmm or pp or RIG_PXMM
+    pxmm = pxmm or pp or rig_pxmm
     wk, hk = size_mm[0] * pxmm / S, size_mm[1] * pxmm / S
     gy = ndi.gaussian_filter(L, 1.0, order=(1, 0)); gx = ndi.gaussian_filter(L, 1.0, order=(0, 1))
     sy = _step(L, 'h'); sx = _step(L, 'v')
-    mc, mr = off_film(L)
     mc_d = ndi.binary_dilation(mc, iterations=8); mr_d = ndi.binary_dilation(mr, iterations=8)
     sx[:, mc_d] = 0; sy[mr_d, :] = 0; gx[:, mc_d] = 0; gy[mr_d, :] = 0
     cols_ok = np.where(~mc)[0]; x_min, x_max = (cols_ok.min(), cols_ok.max()) if len(cols_ok) else (0, w - 1)
@@ -232,16 +248,24 @@ def find(lin, pxmm=None, size_mm=FRAME_MM, tol=0.04, centre_x=None, pos_y=None, 
         cL = weak(left, thr_lo, cL, (centre_x / S) - wk / 2, win); cR = weak(right, thr_lo, cR, (centre_x / S) + wk / 2, win)
     # base level from the film-border strips above and below the frame -> a vertical edge candidate must have
     # an inter-frame gap (uniform base) on its outer side; picture content drops out, frame edges (also of the
-    # neighbouring frames) remain
-    t_ = np.tan(np.radians(angle)); xx_ = np.arange(xr[0], xr[1]); m_ = 0.12 * pxmm / S; M_ = 0.45 * pxmm / S
+    # neighbouring frames) remain. The level is taken in the same columns as the gap (+-2 mm): the light of the
+    # rig is not perfectly uniform (e.g. 10 % across the view with the phone)
+    t_ = np.tan(np.radians(angle)); xc_ = (xr[0] + xr[1]) / 2; m_ = 0.12 * pxmm / S; M_ = 0.45 * pxmm / S
 
     def column(x, y0, y1):              # part of a column inside the image (no wrap-around of negative indices)
         y0, y1 = int(max(y0, 0)), int(min(y1, h))
         return L[y0:y1, x] if y1 > y0 else L[:0, x]
-    stT = [column(x, yT + t_ * (x - (xr[0] + xr[1]) / 2) - M_, yT + t_ * (x - (xr[0] + xr[1]) / 2) - m_) for x in xx_[::4]]
-    stB = [column(x, yB + t_ * (x - (xr[0] + xr[1]) / 2) + m_, yB + t_ * (x - (xr[0] + xr[1]) / 2) + M_) for x in xx_[::4]]
-    v_ = np.concatenate(stT + stB)
-    Lb = float(np.median(v_)) if v_.size > 100 else None
+    xb = np.arange(max(int(x_min), 0), min(int(x_max) + 1, w), 4); lev = []
+    for x in xb:
+        v_ = np.concatenate([column(x, yT + t_ * (x - xc_) - M_, yT + t_ * (x - xc_) - m_),
+                             column(x, yB + t_ * (x - xc_) + m_, yB + t_ * (x - xc_) + M_)])
+        lev.append(np.median(v_) if v_.size >= 4 else np.nan)
+    lev = np.array(lev); okb = np.isfinite(lev)
+    Lb = float(np.median(lev[okb])) if okb.sum() > 25 else None
+
+    def base_near(x0, x1):
+        m = okb & (xb > x0 - 2 * pxmm / S) & (xb < x1 + 2 * pxmm / S)
+        return float(np.median(lev[m])) if m.sum() >= 5 else Lb
 
     def gap(x, side):
         if Lb is None: return True
@@ -250,7 +274,8 @@ def find(lin, pxmm=None, size_mm=FRAME_MM, tol=0.04, centre_x=None, pos_y=None, 
         if x1 - x0 < 3 or mc[x0:x1].any(): return False
         blk = L[yr[0]:yr[1], x0:x1]
         if blk.size < 20: return False
-        return bool(np.median(np.abs(blk - Lb)) < 0.03 and np.percentile(np.abs(blk - Lb), 80) < 0.06)
+        d = np.abs(blk - base_near(x0, x1))
+        return bool(np.median(d) < 0.03 and np.percentile(d, 80) < 0.06)
     cL = [(x, s_) for x, s_ in cL if gap(x, -1)]; cR = [(x, s_) for x, s_ in cR if gap(x, +1)]
     xL, xR, sL, sR = _choose(cL, cR, wk, x_min, x_max + 1, None if centre_x is None else centre_x / S, tol)
     conf.update(left=sL, right=sR)
@@ -274,7 +299,8 @@ def find(lin, pxmm=None, size_mm=FRAME_MM, tol=0.04, centre_x=None, pos_y=None, 
     out = dict(corners=C.tolist(), angle=float(angle), pxmm=float(pxmm), pxmm_source=px_source, edges=conf,
                size_mm=[float(wmm), float(hmm)],
                perforation_rows=[int(np.where(strip)[0].min() * S), int(np.where(strip)[0].max() * S)] if strip.any() else None,
-               off_film=dict(columns=int(mc.sum() * S), rows=int(mr.sum() * S)),
+               off_film=dict(columns=int(mc.sum() * S), rows=int(mr.sum() * S), left=int(np.argmin(mc) * S) if not mc.all() else W,
+                             right=int(np.argmin(mc[::-1]) * S) if not mc.all() else W),
                candidates=dict(top=[[y * S, s] for y, s in cT], bottom=[[y * S, s] for y, s in cB],
                                left=[[x * S, s] for x, s in cL], right=[[x * S, s] for x, s in cR]))
     log(f'  frame: angle {angle:+.2f}°, {wmm:.2f} x {hmm:.2f} mm, px/mm {pxmm:.2f} ({px_source}); '

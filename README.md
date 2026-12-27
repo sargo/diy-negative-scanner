@@ -1,12 +1,15 @@
 # DIY negative scanner
 
 Scripts for digitising whole rolls of 135 film negatives (colour C-41 or black-and-white) with an
-**SVBONY SV205** UVC camera on a DIY stand with backlight and film advance.
+**SVBONY SV205** UVC camera on a DIY stand with backlight and film advance. Instead of the SV205 a phone that
+writes RAW (DNG) photos can be used: **Xiaomi 17T** (`--camera xiaomi`); both share the frame detection and the
+developing.
 
 The workflow has two steps:
 
 1. **`scan_roll.py`**: photographs every frame of the roll in exactly the same way and stores the raw camera data.
-   It uses fixed camera settings and a fixed exposure bracket.
+   It uses fixed camera settings and a fixed exposure bracket. With a phone, it imports the RAW photos and checks
+   them instead.
 2. **`develop_roll.py`**: analyses the scanned roll and writes the positives. It finds the frame position, the film
    base, the film type and the colour balance.
 
@@ -15,7 +18,8 @@ or AI services are used.
 
 ## Hardware
 
-- **SVBONY SV205** camera (UVC; 3264×2160 YUYV at 15 fps) with a lens focused on the film plane.
+- **SVBONY SV205** camera (UVC; 3264×2160 YUYV at 15 fps) with a lens focused on the film plane, **or** a phone held
+  fixed above the stand (Xiaomi 17T: 8192×6144 Bayer RAW, used at half resolution).
 - **Constant backlight** behind the film, kept at the same brightness for calibration and scanning.
 - **Film holder with advance**:
   - the film runs horizontally through the camera view;
@@ -26,12 +30,13 @@ or AI services are used.
 
 The constants that depend on the stand are in `frame_geometry.py`:
 
-- `RIG_PXMM` (71.9 px/mm): image scale, used only when the perforation is not visible.
+- `RIG_PXMM` (71.9 px/mm): image scale, used only when the perforation is not visible. For the phone it is
+  `phone.RIG_PXMM` (48.4 px/mm at half resolution); a phone roll stores its own scale from the first frame.
 - `FRAME_MM`: camera frame size, used only when no frame of the roll shows all four edges.
 
 ## Requirements
 
-- Linux with `v4l2-ctl` (package `v4l-utils`)
+- Linux with `v4l2-ctl` (package `v4l-utils`; not needed for the phone)
 - Python ≥ 3.8 with `numpy`, `scipy` and `Pillow`
 - ImageMagick 7 (the `magick` and `identify` commands)
 - Disk space: raw shots take about 0.3 GB per frame (about 11 GB for a 36-exposure roll). They can be deleted
@@ -95,6 +100,30 @@ Options:
 | `--countdown S` | seconds for advancing the film (default 10) |
 | `--device`, `--calibration` | camera device and calibration file |
 
+### 2b. Or photograph the roll with a phone (Xiaomi 17T)
+
+Take **two RAW photos of every frame**, always with the same manual settings: ISO 50, white balance 3200 K,
+1/250 s for colour film or 1/500 s for black-and-white film, the same zoom and focus. Keep the phone fixed so the
+frame is at about the same place in every photo. Copy the DNG files to a folder and import them:
+
+```bash
+python3 scan_roll.py ~/scans/roll02 --camera xiaomi --source ~/phone/DCIM/roll02 --description "Kodak Gold 200"
+```
+
+- The photos are grouped into frames by content: two photos of the same frame are almost identical inside the lit
+  window of the stand, so the time between them does not matter.
+- They are hard-linked into `ROLL/frame_NNN/` (copied when the folder is on another disk); the originals are not
+  changed. Running the command again imports only the new photos, so you can import while you photograph. The
+  last frame waits until it has both photos (`--include-incomplete` imports it anyway).
+- `--max-frames N` imports at most N frames, e.g. for a test.
+- The first photo of the roll sets the working crop (the lit window of the stand with a dark margin) and the lens
+  shading map used for the whole roll.
+- Warnings: ISO or exposure other than expected or changed within the roll, a frame with a number of photos other
+  than 2 (e.g. 4: the film was not advanced), a frame almost identical to the previous one, clipping, and a frame
+  out of the view. The framing check and `ROLL/preview.jpg` work as for the SV205.
+
+A roll keeps its camera: `scan_roll.py` refuses to add SV205 frames to a phone roll and vice versa.
+
 ### 3. Develop the positives
 
 ```bash
@@ -110,16 +139,16 @@ Options:
 | `--rotate 0\|90\|180\|270`, `--mirror` | orientation of the output |
 | `--exposure frame\|roll\|D` | `frame`: every frame brought to the same mean density, like a minilab printer (default). `roll`: one exposure for the whole roll. A number: a fixed density shift |
 | `--axis roll\|frame\|aR,aB` | grey axis of colour film: shared by the roll (default), per frame, or given |
-| `--saturation 0.85`, `--sharpen 1.5` | colour saturation and luminance sharpening strength |
+| `--saturation S`, `--sharpen 1.5` | colour saturation (default 0.85 for the SV205, 1.3 for the phone) and luminance sharpening strength |
 | `--margin 0.4` | crop inside the frame edges, in mm |
 | `--no-dust` | skip dust and fibre removal |
 | `--tiff` | also write 16-bit TIFFs |
 | `--output DIR` | output directory (default `ROLL/positives`) |
 | `--redo` | recompute the linear negatives from the raw shots |
-| `--delete-raw` | delete the raw shots once the linear negative is saved and verified |
+| `--delete-raw` | delete the raw shots once the linear negative is saved and verified (phone: only the links or copies in the roll) |
 
-The first run builds a linear negative for each frame, which takes about 12 s per frame. Later runs reuse it, so
-trying different options is fast.
+The first run builds a linear negative for each frame, which takes about 12 s per frame (SV205) or 2 s (phone).
+Later runs reuse it, so trying different options is fast. The camera of the roll is read from `roll.json`.
 
 ## Output
 
@@ -172,6 +201,16 @@ ROLL/
 - The brightness ratio between series is measured in the transition zone rather than taken from the nominal times.
 - The result is stored as a 16-bit TIFF with logarithmic encoding v = (log2(lin) + 12) · 4096.
 
+**Phone RAW** (`dng.py`, `phone.py`).
+
+- The DNG is read directly: uncompressed 16-bit Bayer data, black and white levels and the lens shading gain maps
+  (OpcodeList2) from the file.
+- Working image: half resolution (R, mean of both G, B of every 2×2 block; R and B shifted a quarter pixel onto
+  the G centre). The Xiaomi 17T lens does not resolve more than that at this distance.
+- The phone recomputes the shading map for every photo (a few % apart), while the light on the sensor does not
+  change, so the map of the first photo is used for the whole roll.
+- The two photos of a frame are registered (tile shifts and a smooth field, as for the SV205) and averaged.
+
 **Frame geometry** (`frame_geometry.py`).
 
 - Frame edges are long straight lines where the bright film base changes to the denser image. Each candidate line is
@@ -187,7 +226,8 @@ ROLL/
   expected ones. It rejects a single top or bottom edge more than 0.6 mm from the expected film height, and places
   the still missing edges at the expected position. A frame shifted sideways on purpose (e.g. out of the view) is
   still found from its visible edge.
-- The scale (px/mm) comes from the perforation pitch (4.75 mm), found by autocorrelation.
+- The scale (px/mm) comes from the perforation pitch (4.75 mm), found by autocorrelation in the rows that repeat
+  with a period near the expected pitch (the perforation strips).
 
 **Developing** (`develop_roll.py`).
 
@@ -217,6 +257,8 @@ ROLL/
 | `hdr_merge.py` | registration, averaging and merge of the exposure bracket; linear TIFF I/O |
 | `frame_geometry.py` | frame corners, rotation and scale |
 | `stack.py` | registered averaging of camera frames |
+| `phone.py` | phone RAW: expected settings, grouping into frames, working crop, merge of the photos of a frame |
+| `dng.py` | DNG reader: Bayer data, levels, lens shading maps, half-resolution RGB |
 | `crf.py` | Debevec–Malik response-curve solver |
 | `yuyv.py` | YUYV frame reading and BT.601 conversion |
 | `camera_calibration.json` | calibration from the author's stand (recalibrate for yours) |
@@ -229,3 +271,5 @@ ROLL/
 - 135 format only (perforation pitch and frame size are built in).
 - Linux only: V4L2 and terminal key handling.
 - The camera sends chroma at half horizontal resolution (YUYV 4:2:2), so colour detail is lower than luminance detail.
+- Phone: only uncompressed Bayer DNG is read. With the Xiaomi 17T at the author's distance the frame is about
+  1750×1170 px (48 px/mm); moving the phone closer, so the frame fills more of the sensor, gives more detail.

@@ -3,9 +3,10 @@
 no frames are sent anywhere.
 
 Script 1 photographs every frame the same way; only here the analysis and adaptation to the film take place:
-  1. series of raw shots -> linear negative (hdr_merge: shot registration, averaging, linearisation with the
-     calibration stored in the roll at scan time, merge of the three times) -> ROLL/linear/frame_NNN.tif (cache:
-     later runs are fast);
+  1. raw shots -> linear negative -> ROLL/linear/frame_NNN.tif (cache: later runs are fast). SV205: hdr_merge (shot
+     registration, averaging, linearisation with the calibration stored in the roll at scan time, merge of the
+     three times). Phone: phone.merge (the RAW photos of the frame at half resolution, cropped to the window of the
+     rig, lens shading of the roll, registered and averaged);
   2. every frame: black/flare level from the dark strip of the rig at the border of the view, frame position
      (frame_geometry: corners, rotation), film-base samples (narrow rebate strips above and below the frame,
      gaps between frames), direct light in the perforation holes;
@@ -29,11 +30,14 @@ from scipy import ndimage as ndi
 from PIL import Image, ImageDraw
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import hdr_merge as hm, frame_geometry as fg
+import hdr_merge as hm, frame_geometry as fg, phone
 
 SIGMOID = (7.2, 0.38)          # tone curve fitted earlier to lab scans (Kodak Gold), applied to density
 SATURATION = 0.85              # the camera runs with saturation=68 (YUV chroma x2), so colours in density are already
                                # separated more strongly than from a phone RAW; 0.85 = chroma like the lab scan
+SATURATION_PHONE = 1.3         # phone RAW: chroma close to the SV205 output of the same Gold 200 frames (to be confirmed)
+CAMERAS = dict(sv205=dict(rig_pxmm=fg.RIG_PXMM, saturation=SATURATION),
+               xiaomi=dict(rig_pxmm=phone.RIG_PXMM, saturation=SATURATION_PHONE))
 SHARPEN = (0.018, 1.5)         # (radius in mm on film, strength): compensates camera+lens blur; luminance only,
                                # in density space
 DENSITY_TARGET = 0.30          # mean luminance density at which the SIGMOID curve matched the lab scans
@@ -88,28 +92,38 @@ def poly(x, y, W, H, deg=2):
 
 
 # ------------------------------------------------------------------ 1. linear negative
-def linear(roll, nr, cal, redo, delete_raw, log):
+def linear(roll, nr, R, cal, redo, delete_raw, log):
     d = os.path.join(roll, f'frame_{nr:03d}'); od = os.path.join(roll, 'linear'); os.makedirs(od, exist_ok=True)
     tif = os.path.join(od, f'frame_{nr:03d}.tif')
     if os.path.exists(tif) and not redo:
         return tif
     info_fr = json.load(open(os.path.join(d, 'frame.json')))
-    files = sorted(info_fr['files'], key=lambda p: p['time'])
+    phone_roll = R.get('camera') == 'xiaomi'
+    files = info_fr['files'] if phone_roll else sorted(info_fr['files'], key=lambda p: p['time'])
     paths = [os.path.join(d, p['file']) for p in files]
     if not all(os.path.exists(s) for s in paths):
         raise SystemExit(f'frame {nr:03d}: raw files missing and no {tif}')
     t0 = time.time()
-    lin, info = hm.merge(paths, [p['time'] for p in files], cal, log=log)
+    if phone_roll:
+        gains = json.load(open(os.path.join(roll, R['lens_shading']))) if R.get('lens_shading') else None
+        lin, info = phone.merge(paths, R['crop'], gains, log=lambda m: None)
+    else:
+        lin, info = hm.merge(paths, [p['time'] for p in files], cal, log=log)
     hm.save_tif(lin, tif)
     info.update(frame=nr, time_s=round(time.time() - t0, 1))
     json.dump(info, open(tif + '.json', 'w'), indent=1)
-    log(f'  frame {nr:03d}: linear negative ({info["time_s"]:.0f} s; shot noise {info.get("frame_noise_Y_LSB")} LSB; '
-        f'share of longer times R,G,B: ' + ' / '.join('%.0f,%.0f,%.0f %%' % tuple(100 * np.array(u)) for u in info['share']) + ')')
+    if phone_roll:
+        log(f'  frame {nr:03d}: linear negative ({info["time_s"]:.0f} s; {info["photos"]} photos; registration ' +
+            ('; '.join(r['method'] + (' %+.1f,%+.1f px' % tuple(r['shift_px']) if 'shift_px' in r else '')
+                       for r in info['registration']) or 'none (one photo)') + ')')
+    else:
+        log(f'  frame {nr:03d}: linear negative ({info["time_s"]:.0f} s; shot noise {info.get("frame_noise_Y_LSB")} LSB; '
+            f'share of longer times R,G,B: ' + ' / '.join('%.0f,%.0f,%.0f %%' % tuple(100 * np.array(u)) for u in info['share']) + ')')
     if delete_raw:
         chk = hm.read_tif(tif)
         if chk.shape == lin.shape and np.allclose(chk[::97, ::89], lin[::97, ::89], rtol=1e-3, atol=1e-5):
             for s in set(paths): os.remove(s)
-            log(f'  frame {nr:03d}: raw shots deleted')
+            log(f'  frame {nr:03d}: raw shots deleted' + (' (only the links/copies in the roll)' if phone_roll else ''))
     return tif
 
 
@@ -373,7 +387,7 @@ def mean_from_channels(m, axis, ftype):
 
 def save(out, path_jpg, a, tiff):
     if out.ndim == 2:
-        im = Image.fromarray((out * 255 + 0.5).astype(np.uint8), 'L')
+        im = Image.fromarray((out * 255 + 0.5).astype(np.uint8))           # 2-D uint8 -> mode L
     else:
         im = Image.fromarray((out * 255 + 0.5).astype(np.uint8))
     tr = []
@@ -418,16 +432,21 @@ def main():
     p.add_argument('--mirror', action='store_true', help='mirror image (film with the emulsion towards the camera)')
     p.add_argument('--exposure', default='frame', help="'frame' (auto like a minilab), 'roll' (one for all frames) or a number D")
     p.add_argument('--axis', default='roll', help="grey axis: 'roll', 'frame' or 'aR,aB'")
-    p.add_argument('--saturation', type=float, default=SATURATION)
+    p.add_argument('--saturation', type=float, default=None,
+                   help=f'colour saturation (default {SATURATION} for sv205, {SATURATION_PHONE} for xiaomi)')
     p.add_argument('--sharpen', type=float, default=SHARPEN[1])
     p.add_argument('--margin', type=float, default=MARGIN_MM, help='crop inside the frame edges [mm]')
     p.add_argument('--no-dust', action='store_true', help='skip dust and fibre removal')
     p.add_argument('--tiff', action='store_true', help='also write a 16-bit TIFF')
     p.add_argument('--output', default=None, help='directory for positives (default ROLL/positives)')
     p.add_argument('--redo', action='store_true', help='recompute linear negatives from the raw shots')
-    p.add_argument('--delete-raw', action='store_true', help='delete the raw shots after saving the linear negative (about 0.3 GB/frame)')
+    p.add_argument('--delete-raw', action='store_true', help='delete the raw shots after saving the linear negative '
+                   '(SV205 about 0.3 GB/frame; phone: the photos in the roll - hard links keep the originals)')
     a = p.parse_args(); log = print
-    R = json.load(open(os.path.join(a.roll, 'roll.json'))); cal = json.load(open(os.path.join(a.roll, 'calibration.json')))
+    R = json.load(open(os.path.join(a.roll, 'roll.json'))); cam = R.get('camera', 'sv205')
+    cal = json.load(open(os.path.join(a.roll, 'calibration.json'))) if cam == 'sv205' else None
+    if a.saturation is None: a.saturation = CAMERAS[cam]['saturation']
+    rig = R.get('rig_pxmm') or CAMERAS[cam]['rig_pxmm']
     nrs = sorted(int(m.group(1)) for d in os.listdir(a.roll) if (m := re.fullmatch(r'frame_(\d{3})', d)))
     if not nrs: sys.exit('no frames in ' + a.roll)
     chosen = parse_range(a.frames, nrs)
@@ -437,19 +456,19 @@ def main():
     log('1-2. linear negatives and frame analysis')
     AN, SM, tifs = {}, {}, {}
     for nr in nrs:
-        tifs[nr] = linear(a.roll, nr, cal, a.redo, a.delete_raw, log)
+        tifs[nr] = linear(a.roll, nr, R, cal, a.redo, a.delete_raw, log)
         pa = tifs[nr] + '.analysis.json'; ps = tifs[nr] + '.samples.npy'
         if os.path.exists(pa) and os.path.getmtime(pa) >= os.path.getmtime(tifs[nr]) and not a.redo:
             AN[nr] = json.load(open(pa)); SM[nr] = np.load(ps); continue
         log(f' frame {nr:03d}:')
         lin = hm.read_tif(tifs[nr])
-        AN[nr], SM[nr] = analyse(lin, log=log)
+        AN[nr], SM[nr] = analyse(lin, dict(rig_pxmm=rig), log=log)
         json.dump(AN[nr], open(pa, 'w'), indent=1); np.save(ps, SM[nr])
     H, W = R['resolution'][1], R['resolution'][0]
     # 3. roll: px/mm, frame size, position; new search for uncertain edges
     log('3. roll parameters')
     pxs = [AN[k]['geo']['pxmm'] for k in nrs if AN[k]['geo']['pxmm_source'] == 'perforation']
-    pxmm = float(np.median(pxs)) if pxs else fg.RIG_PXMM
+    pxmm = float(np.median(pxs)) if pxs else rig
     full = [k for k in nrs if all(v == 'detected' for v in AN[k]['geo']['edges'].values())]
     if full:
         size = [float(np.median([AN[k]['geo']['size_mm'][i] for k in full])) for i in (0, 1)]
@@ -471,7 +490,7 @@ def main():
             sx_prev = np.array(g['corners'])[:, 0].mean()
             AN[nr], SM[nr] = analyse(lin, dict(pxmm=pxmm, size_mm=size, tol=0.015, centre_x=sx_prev if
                                                any(v == 'detected' for k_, v in g['edges'].items() if k_ in ('left', 'right')) else mid_x,
-                                               pos_y=pos_y, angle=angle), log=log)
+                                               pos_y=pos_y, angle=angle, rig_pxmm=rig), log=log)
             AN[nr]['searched_again'] = True
             json.dump(AN[nr], open(tifs[nr] + '.analysis.json', 'w'), indent=1); np.save(tifs[nr] + '.samples.npy', SM[nr])
     lmap = fit_light_map(SM, W, H, log)
